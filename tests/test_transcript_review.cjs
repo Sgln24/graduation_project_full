@@ -54,8 +54,15 @@ class Element {
     closest() { return null; }
     querySelector() { return null; }
     querySelectorAll(selector) {
-        if (selector === '.transcript-line') return this.children.filter(item => item.classList.contains('transcript-line'));
-        return [];
+        const selectors = selector.split(',').map(item => item.trim());
+        const matches = selectors.some(candidate => {
+            const classes = candidate.split('.').filter(Boolean);
+            return classes.length && classes.every(name => this.classList.contains(name));
+        });
+        const descendants = this.children.flatMap(child =>
+            typeof child.querySelectorAll === 'function' ? child.querySelectorAll(selector) : []
+        );
+        return matches ? [this, ...descendants] : descendants;
     }
     focus() {}
     select() {}
@@ -254,6 +261,7 @@ async function run() {
     const text = line.children.find(child => child.classList.contains('transcript-text'));
     const wordNode = text.children[0];
     assert.equal(wordNode.classList.contains('low-confidence'), true);
+    assert.equal(confidenceStatus.textContent.includes('2 low-confidence items'), true);
     await wordNode.dispatch('click');
     assert.equal(player.currentTime, 5, 'Clicking a word seeks to its exact start');
     assert.equal(player.playCalls, 1, 'Clicking a word starts playback');
@@ -270,6 +278,18 @@ async function run() {
     assert.equal(state.currentTranscriptVersionId, 'version-2');
     assert.equal(notifications.length, 1);
     assert.deepEqual(errors, []);
+
+    confidenceFilter.checked = true;
+    context.updateTranscriptDisplay();
+    assert.equal(transcriptContainer.children.length, 2);
+    assert.equal(
+        transcriptContainer.children.every(
+            child => child.classList.contains('low-confidence')
+        ),
+        true,
+    );
+    confidenceFilter.checked = false;
+    context.updateTranscriptDisplay();
 
     await autoFixButton.dispatch('click');
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -299,9 +319,16 @@ async function run() {
     assert.equal(savedTranscript[2].text, ' Recieve it.');
 
     state.currentTranscript = [{text: 'No scores available.', start: 20}];
+    confidenceFilter.checked = true;
     context.updateTranscriptDisplay();
-    assert.equal(confidenceStatus.textContent.includes('Use Auto-Fix'), true);
-    assert.equal(transcriptContainer.children[0].classList.contains('low-confidence'), false);
+    assert.equal(confidenceStatus.textContent.includes('Auto-Fix'), true);
+    assert.equal(transcriptContainer.children.length, 1);
+    assert.equal(
+        transcriptContainer.children[0].classList.contains('transcript-confidence-empty'),
+        true,
+    );
+    confidenceFilter.checked = false;
+    context.updateTranscriptDisplay();
     await autoFixButton.dispatch('click');
     await new Promise(resolve => setTimeout(resolve, 0));
     const contextualSuggestion = transcriptContainer.children[0].children

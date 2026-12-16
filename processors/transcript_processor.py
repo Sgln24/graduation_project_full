@@ -31,6 +31,7 @@ from project_paths import VIDEO_DIR, TRANSCRIPTS_DIR, SCENES_DIR, SUMMARIES_DIR
 from processors import transcript_versions
 from audio_decoder import decode_audio_samples
 from ffmpeg_tools import select_media_with_audio
+from llm_runtime import model_chain, model_name as runtime_model_name, runtime
 
 TRANSCRIPTION_MODELS = tuple(WHISPER_MODELS) + tuple(CLOUD_TRANSCRIPTION_MODELS)
 SPEAKER_MODES = ("standard", "fast")
@@ -44,10 +45,12 @@ TRANSCRIPTION_CODE_SWITCH_GUIDANCE = (
 OCR_PROMPT_MAX_TOKENS = 120
 GLOSSARY_MAX_TERMS = 300
 GLOSSARY_TERM_MAX_CHARACTERS = 120
-CODE_SWITCH_MODEL = os.getenv(
+CODE_SWITCH_MODEL = runtime_model_name(
     "GROQ_CODE_SWITCH_MODEL", "openai/gpt-oss-120b"
 )
-CODE_SWITCH_FALLBACK_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+CODE_SWITCH_FALLBACK_MODELS = model_chain(
+    "openai/gpt-oss-120b", "openai/gpt-oss-20b"
+)
 CODE_SWITCH_BATCH_SIZE = 12
 CODE_SWITCH_REFERENCE_CHARACTERS = 6000
 ASR_LANGUAGE_CODES = frozenset({
@@ -606,7 +609,9 @@ def _parse_code_switch_response(response_text, expected_ids):
     data = json.loads(text)
     rows = data.get("normalizations") if isinstance(data, dict) else data
     if not isinstance(rows, list):
-        raise ValueError("Groq returned no code-switch normalizations")
+        raise ValueError(
+            f"{runtime().label} returned no code-switch normalizations"
+        )
     normalized = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -672,7 +677,10 @@ async def normalize_code_switching(
         raise RuntimeError("Code-switch normalization mutated the verbatim transcript")
 
     status = "fallback"
-    message = "Groq AI is not configured; deterministic normalization was saved."
+    message = (
+        f"{runtime().label} AI is not configured; "
+        "deterministic normalization was saved."
+    )
     provider = "deterministic"
     used_llm = False
     active_model = CODE_SWITCH_MODEL

@@ -66,6 +66,7 @@ from processors.transcript_processor import (
 )
 from cloud_transcribe import cloud_provider_status, recommended_transcription_model
 from transcribe import get_whisper_device_config
+from llm_runtime import runtime
 from processors.embedding_processor import EmbeddingProcessor
 from processors.summary_processor import SummaryProcessor
 from processors import transcript_versions
@@ -138,7 +139,7 @@ async def runtime_status():
     default_chain = summary_processor._translation_chain()
     translation_status = {
         "translation_default_provider": (
-            {"gemini": "Gemini", "groq": "Groq", "openai": "OpenAI",
+            {"gemini": "Gemini", "groq": runtime().label, "openai": "OpenAI",
              "libretranslate": "LibreTranslate", "microsoft": "Microsoft Translator"}[default_chain[0][0]]
             if default_chain else None
         ),
@@ -148,6 +149,9 @@ async def runtime_status():
         "gemini_configured": bool(summary_processor.model),
         "openai_configured": bool(summary_processor.openai_client),
         "groq_configured": bool(summary_processor.groq_client),
+        "ai_deployment_mode": runtime().mode,
+        "ai_provider": runtime().label,
+        "ai_model": runtime().default_model,
         "huggingface_token_configured": bool(get_huggingface_token()),
         "speaker_modes": list(SPEAKER_MODES),
         "transcription_providers": cloud_provider_status(),

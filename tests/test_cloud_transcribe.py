@@ -1,4 +1,5 @@
 import os
+import math
 import subprocess
 import sys
 import tempfile
@@ -215,6 +216,16 @@ class CloudTranscriptionTests(unittest.TestCase):
             "probability": 0.9,
         }])
         self.assertEqual(result[0]["confidence"], 0.9)
+
+    def test_groq_avg_log_probability_becomes_segment_confidence(self):
+        result = cloud_transcribe._item_confidence({
+            "start": 0.0,
+            "end": 1.0,
+            "text": "Uncertain.",
+            "avg_logprob": -0.8,
+        })
+
+        self.assertAlmostEqual(result, math.exp(-0.8))
 
     def test_explicit_language_is_sent_to_groq_and_recorded(self):
         client = mock.Mock()

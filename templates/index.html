@@ -499,7 +499,7 @@
                             <span id="transcriptCodeSwitchStatus" class="code-switch-status-badge" role="status" hidden></span>
                             <small id="cleanedTranscriptStatus" class="cleaned-transcript-status" role="status" aria-live="polite"></small>
                             <div class="transcript-confidence-controls" aria-label="Low-confidence transcript review">
-                                <label for="transcriptConfidenceThreshold">Low confidence below</label>
+                                <label for="transcriptConfidenceThreshold">Show confidence below</label>
                                 <input id="transcriptConfidenceThreshold" type="number" min="0" max="1" step="0.05" value="0.75">
                                 <label><input id="transcriptLowConfidenceFilter" type="checkbox"> Only low-confidence items</label>
                                 <button id="nextLowConfidenceBtn" class="btn btn-secondary btn-action" type="button">Next low-confidence</button>
@@ -1304,7 +1304,7 @@
             <button id="mindmapFullBtn" class="btn btn-secondary" type="button" aria-pressed="false">Outline</button>
             <button id="mindmapRevisionBtn" class="btn btn-secondary" type="button" aria-pressed="false">Revision view</button>
             <label><input id="mindmapUseLlm" type="checkbox" checked> Use AI explanations</label>
-            <label><input id="mindmapCloud" type="checkbox"> Use Groq AI (sends lecture text to Groq)</label>
+            <label><input id="mindmapCloud" type="checkbox"> <span data-ai-runtime-text="Use {provider} AI (sends lecture text to the configured backend)">Use Groq AI (sends lecture text to Groq)</span></label>
         </div>
         <small id="mindmapStatus" role="status" aria-live="polite"></small>
         <div id="mindmapBody" class="mindmap-body"></div>
@@ -1316,20 +1316,21 @@
                 <h2 id="tutorHeading">AI Tutor</h2>
                 <button class="dialog-close" type="submit" aria-label="Close tutor">&times;</button>
             </div>
-            <small>Groq AI is optional. Your question and matching lecture excerpts are sent only when you opt in below.</small>
+            <small data-ai-runtime-text="{provider} AI is optional. Your question and matching lecture excerpts are sent only when you opt in below.">Groq AI is optional. Your question and matching lecture excerpts are sent only when you opt in below.</small>
             <div id="tutorChat" style="max-height: 280px; overflow-y: auto; border: 1px solid #dfe3f0; border-radius: 8px; padding: 12px; margin: 16px 0; background: rgba(255,255,255,0.04);"></div>
             <label for="tutorInput">Ask about this lecture</label>
             <textarea id="tutorInput" rows="3" placeholder="Example: Explain the main idea of the lecture and summarize the key definitions."></textarea>
             <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px;">
                 <button id="tutorSendBtn" class="btn btn-primary" type="button">Ask</button>
                 <button id="tutorVoiceBtn" class="btn btn-secondary" type="button">Use microphone</button>
-                <label style="display:flex; align-items:center; gap:6px; font-size: 0.9em;" title="Your question and matching lecture excerpts are sent to Groq when you opt in."><input id="tutorFallback" type="checkbox">Use Groq AI</label>
+                <label style="display:flex; align-items:center; gap:6px; font-size: 0.9em;"><input id="tutorFallback" type="checkbox"><span data-ai-runtime-text="Use {provider} AI">Use Groq AI</span></label>
             </div>
             <small id="tutorStatus" role="status" aria-live="polite"></small>
         </form>
     </dialog>
 
     <!-- Scripts -->
+    <script src="/static/js/ai-runtime.js"></script>
     <script src="/static/js/popup-placement.js?v=slide-downloads-20261007"></script>
     <script src="/static/js/layout-resize.js?v=slide-downloads-20261007"></script>
     <script src="/static/js/mindmap.js"></script>

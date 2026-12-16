@@ -24,6 +24,7 @@ from tutor import (
     groq_disabled,
     load_transcript_segments,
 )
+from llm_runtime import create_client, model_name, runtime
 
 MAX_SECTIONS = 8
 MAX_CONCEPTS = 4
@@ -192,12 +193,12 @@ def _extractive_section(index: int, section: List[Dict[str, Any]], keywords: Lis
 
 
 def _groq_json(prompt: str) -> Optional[Dict[str, Any]]:
-    if not os.getenv("GROQ_API_KEY") or OpenAI is None:
+    if not runtime().configured or OpenAI is None:
         return None
     try:
-        client = OpenAI(api_key=os.getenv("GROQ_API_KEY"), base_url="https://api.groq.com/openai/v1")
+        client = create_client(OpenAI)
         reply = client.chat.completions.create(
-            model=os.getenv("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b"),
+            model=model_name("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b"),
             messages=[{"role": "system", "content": LLM_SYSTEM}, {"role": "user", "content": prompt}],
             temperature=0.2,
         )
@@ -290,7 +291,7 @@ def generate_mindmap(video_id: str, *, use_llm: bool = True, allow_cloud_fallbac
 
     groq_was_disabled = local_only()
     if groq_was_disabled and allow_cloud_fallback:
-        notices = ["Groq AI is disabled because TUTOR_LOCAL_ONLY is set."]
+        notices = [f"{runtime().label} AI is disabled because TUTOR_LOCAL_ONLY is set."]
     else:
         notices = []
     if groq_was_disabled:
@@ -302,12 +303,15 @@ def generate_mindmap(video_id: str, *, use_llm: bool = True, allow_cloud_fallbac
             data, method = None, "extractive"
             if allow_cloud_fallback:
                 data, method = _groq_json(prompt), "llm-groq"
-                if data is not None and not any("Groq" in n for n in notices):
-                    notices.append("Lecture text for some sections was sent to Groq with your consent.")
-                elif data is None and not any("Groq" in n for n in notices):
+                if data is not None and not any(runtime().label in n for n in notices):
                     notices.append(
-                        "Groq AI was unavailable; explanations were extracted from the transcript. "
-                        "Check GROQ_API_KEY and the Groq model configuration."
+                        f"Lecture text for some sections was sent to {runtime().label} "
+                        "with your consent."
+                    )
+                elif data is None and not any(runtime().label in n for n in notices):
+                    notices.append(
+                        f"{runtime().label} AI was unavailable; explanations were extracted "
+                        "from the transcript. Check the configured AI backend."
                     )
             if data is not None:
                 apply_llm(node, section, data, method, scenes)

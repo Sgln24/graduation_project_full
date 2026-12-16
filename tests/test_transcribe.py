@@ -109,6 +109,35 @@ class TranscribeAudioTests(unittest.TestCase):
         self.assertEqual(result[0][0].segments[0]["confidence"], 0.95)
         self.mock_decoder.assert_called_once_with("video.mp4")
 
+    def test_segment_log_probability_is_saved_when_word_scores_are_unavailable(self):
+        segment = SimpleNamespace(
+            start=1.25,
+            end=3.5,
+            text=" Segment text ",
+            avg_logprob=-0.7,
+            words=[
+                SimpleNamespace(
+                    start=1.25,
+                    end=3.5,
+                    word=" Segment text",
+                    probability=None,
+                )
+            ],
+        )
+        with mock.patch.object(
+            transcribe,
+            "decode_audio_samples",
+            return_value=self.audio,
+        ), mock.patch.object(
+            FakeWhisperModel,
+            "transcribe",
+            return_value=(iter([segment]), SimpleNamespace(duration=5, language="en")),
+        ):
+            result = list(transcribe.transcribe_audio("video.mp4"))
+
+        self.assertAlmostEqual(result[0][0].segments[0]["confidence"], np.exp(-0.7))
+        self.assertNotIn("probability", result[0][0].segments[0]["words"][0])
+
     def test_gpu_keeps_batch_size_sixteen(self):
         original_device_config = transcribe.get_whisper_device_config
         transcribe.get_whisper_device_config = lambda **kwargs: ("cuda", "float16")

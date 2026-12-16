@@ -9,11 +9,12 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, List, Optional
+from llm_runtime import create_client, model_name as runtime_model_name, runtime
 
 MAX_VIDEO_SOURCES = 5
 MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
 SUPPORTED_DOCUMENT_EXTENSIONS = {".txt", ".md", ".docx", ".pdf", ".pptx"}
-GROQ_MODEL_DEFAULT = os.getenv("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b")
+GROQ_MODEL_DEFAULT = runtime_model_name("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b")
 
 
 class FusionValidationError(ValueError):
@@ -313,29 +314,34 @@ def synthesize_local_lecture(source_entries: List[dict[str, Any]], relationships
 
 
 def ensure_groq_available(model_name: str = GROQ_MODEL_DEFAULT):
-    """Validate Groq configuration before making a consented API request."""
-    if not os.getenv("GROQ_API_KEY"):
-        raise RuntimeError("Groq AI was selected, but GROQ_API_KEY is not configured.")
+    """Validate the configured AI backend before a consented request."""
+    if not runtime().configured:
+        if runtime().mode == "groq":
+            raise RuntimeError(
+                "Groq AI was selected, but GROQ_API_KEY is not configured."
+            )
+        raise RuntimeError(
+            f"{runtime().label} AI was selected, but it is not configured."
+        )
     try:
         import openai  # noqa: F401
     except ImportError as error:
         raise RuntimeError("Groq AI requires the 'openai' package installed.") from error
-    return {"runtime": "Groq", "model": model_name, "ready": True}
+    return {"runtime": runtime().label, "model": runtime_model_name(
+        "TUTOR_GROQ_MODEL", model_name
+    ), "ready": True}
 
 
 def _cloud_narrative(source_entries: List[dict[str, Any]], model_name: str = GROQ_MODEL_DEFAULT) -> List[str]:
     """Ask Groq for a short unified narrative after explicit user consent."""
-    api_key = os.getenv("GROQ_API_KEY")
-    if not api_key:
-        raise RuntimeError("Groq AI was selected, but GROQ_API_KEY is not configured.")
     try:
         from openai import OpenAI
     except ImportError as error:
         raise RuntimeError("Groq AI requires the 'openai' package installed.") from error
     material = "\n\n".join(f"[{s['label']}]\n{_normalize_text(s['text'])[:3000]}" for s in source_entries[:8])
-    client = OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
+    client = create_client(OpenAI)
     reply = client.chat.completions.create(
-        model=model_name,
+        model=runtime_model_name("TUTOR_GROQ_MODEL", model_name),
         messages=[
             {"role": "system", "content": "You merge several lecture sources into one study narrative. Use only the supplied text. Reply with 4 to 6 short bullet lines, one per line, no preamble."},
             {"role": "user", "content": material},
@@ -494,8 +500,9 @@ def run_local_fusion(video_sources: Optional[Iterable[Any]] = None, uploaded_fil
         },
         "validation": validated,
         "local_model": {
-            "runtime": "Groq" if used_cloud else "Local synthesis",
-            "model": model_name if used_cloud else "deterministic",
+            "runtime": runtime().label if used_cloud else "Local synthesis",
+            "model": runtime_model_name("TUTOR_GROQ_MODEL", model_name)
+            if used_cloud else "deterministic",
         },
         "used_cloud_fallback": used_cloud,
     }

@@ -8,6 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 from ffmpeg_tools import media_executable, select_media_with_audio
+from llm_runtime import deployment_mode
 
 CLOUD_TRANSCRIPTION_MODELS = {
     "gemini:gemini-3.8-flash": {
@@ -59,6 +60,8 @@ def is_cloud_model(model):
 
 
 def provider_api_key(provider):
+    if provider == "groq" and deployment_mode() == "local":
+        return None
     for name in PROVIDER_KEY_NAMES.get(provider, ()):
         value = (os.getenv(name) or "").strip()
         if value:
@@ -239,11 +242,24 @@ def _field(item, name, default=None):
     return getattr(item, name, default)
 
 
-def _normalized_confidence(value):
+def _normalized_confidence(value, *, log_probability=False):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     value = float(value)
-    return value if math.isfinite(value) and 0 <= value <= 1 else None
+    if not math.isfinite(value):
+        return None
+    if log_probability:
+        return math.exp(value) if value <= 0 else None
+    return value if 0 <= value <= 1 else None
+
+
+def _item_confidence(item):
+    confidence = _normalized_confidence(_field(item, "confidence", None))
+    if confidence is None:
+        confidence = _normalized_confidence(
+            _field(item, "avg_logprob", None), log_probability=True
+        )
+    return confidence
 
 
 def _transcribe_groq_chunk(
@@ -278,7 +294,7 @@ def _transcribe_groq_chunk(
                 "end": float(_field(segment, "end", 0) or 0),
                 "text": text,
             }
-            confidence = _normalized_confidence(_field(segment, "confidence", None))
+            confidence = _item_confidence(segment)
             words = []
             for word in _field(segment, "words", None) or []:
                 word_item = {
@@ -286,9 +302,9 @@ def _transcribe_groq_chunk(
                     "start": float(_field(word, "start", 0) or 0),
                     "end": float(_field(word, "end", 0) or 0),
                 }
-                probability = _normalized_confidence(
-                    _field(word, "probability", _field(word, "confidence", None))
-                )
+                probability = _normalized_confidence(_field(word, "probability", None))
+                if probability is None:
+                    probability = _item_confidence(word)
                 if probability is not None:
                     word_item["probability"] = probability
                 words.append(word_item)
@@ -378,7 +394,7 @@ def parse_gemini_segments(response_text, clip_duration, language=None):
         start = min(max(start, previous_start), clip_duration)
         end = min(max(end, start), clip_duration)
         segment = {"start": start, "end": end, "text": content}
-        confidence = _normalized_confidence(item.get("confidence"))
+        confidence = _item_confidence(item)
         if confidence is not None:
             segment["confidence"] = confidence
         if "words" in item:

@@ -5,12 +5,15 @@ import json
 import math
 import os
 import re
+from llm_runtime import model_chain, model_name as runtime_model_name, runtime
 
 
-GROQ_TRANSCRIPT_AI_MODEL = os.getenv(
+GROQ_TRANSCRIPT_AI_MODEL = runtime_model_name(
     "GROQ_TRANSCRIPT_AI_MODEL", "openai/gpt-oss-120b"
 )
-GROQ_TRANSCRIPT_AI_FALLBACK_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+GROQ_TRANSCRIPT_AI_FALLBACK_MODELS = model_chain(
+    "openai/gpt-oss-120b", "openai/gpt-oss-20b"
+)
 AI_TIMEOUT_SECONDS = 75
 AUTO_FIX_BATCH_SIZE = 20
 MATH_BATCH_SIZE = 20
@@ -292,16 +295,18 @@ def _parse_json_object(response_text, label):
         value = json.loads(text)
     except (TypeError, json.JSONDecodeError) as error:
         raise TranscriptAIError(
-            f"Groq returned invalid JSON for {label}. Retry the request."
+            f"{runtime().label} returned invalid JSON for {label}. Retry the request."
         ) from error
     if not isinstance(value, dict):
-        raise TranscriptAIError(f"Groq returned an invalid {label} response.")
+        raise TranscriptAIError(
+            f"{runtime().label} returned an invalid {label} response."
+        )
     return value
 
 
 def _safe_error_text(error):
     text = str(error)
-    for key in ("GROQ_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY"):
+    for key in ("GROQ_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "LOCAL_LLM_API_KEY"):
         secret = os.getenv(key)
         if secret:
             text = text.replace(secret, "[redacted]")
@@ -315,10 +320,18 @@ def _safe_error_text(error):
 async def _groq_json(summary_processor, prompt, label, max_tokens=3000):
     summary_processor._refresh_clients()
     if not getattr(summary_processor, "groq_client", None):
+        if runtime().mode == "groq":
+            raise TranscriptAIError(
+                "Groq AI is not configured. Add GROQ_API_KEY to the server "
+                "environment and restart."
+            )
         raise TranscriptAIError(
-            "Groq AI is not configured. Add GROQ_API_KEY to the server environment and restart."
+            f"{runtime().label} AI is not configured. Check the vLLM endpoint "
+            "and server deployment settings, then restart."
         )
-    configured_model = os.getenv("GROQ_TRANSCRIPT_AI_MODEL", GROQ_TRANSCRIPT_AI_MODEL)
+    configured_model = runtime_model_name(
+        "GROQ_TRANSCRIPT_AI_MODEL", GROQ_TRANSCRIPT_AI_MODEL
+    )
     models = list(dict.fromkeys(model for model in (
         configured_model,
         getattr(summary_processor, "groq_model_name", None),
@@ -342,7 +355,9 @@ async def _groq_json(summary_processor, prompt, label, max_tokens=3000):
             )
             return _parse_json_object(response, label)
         except asyncio.TimeoutError as error:
-            raise TranscriptAIError("Groq AI timed out. Try again shortly.") from error
+            raise TranscriptAIError(
+                f"{runtime().label} AI timed out. Try again shortly."
+            ) from error
         except Exception as error:
             last_error = error
             unavailable = any(marker in str(error).casefold() for marker in (
@@ -360,16 +375,16 @@ async def _groq_json(summary_processor, prompt, label, max_tokens=3000):
         )
         if is_quota:
             message = (
-                "Groq AI is rate-limited or out of quota. "
+                f"{runtime().label} AI is rate-limited or out of quota. "
                 "Try again after the provider's limit resets."
             )
         else:
             message = (
-                f"Groq AI could not complete {label}: "
+                f"{runtime().label} AI could not complete {label}: "
                 f"{_safe_error_text(error)}"
             )
         raise TranscriptAIError(message) from error
-    raise TranscriptAIError(f"Groq AI could not complete {label}.")
+    raise TranscriptAIError(f"{runtime().label} AI could not complete {label}.")
 
 
 async def propose_low_confidence_fixes(summary_processor, transcript, scenes, threshold=0.75):
@@ -403,7 +418,9 @@ async def propose_low_confidence_fixes(summary_processor, transcript, scenes, th
         by_id = {item["id"]: item for item in batch}
         returned = data.get("suggestions")
         if not isinstance(returned, list):
-            raise TranscriptAIError("Groq returned no structured transcript suggestions.")
+            raise TranscriptAIError(
+                f"{runtime().label} returned no structured transcript suggestions."
+            )
         seen = set()
         for item in returned:
             if not isinstance(item, dict):
@@ -460,7 +477,9 @@ async def convert_spoken_math(summary_processor, cleaned_segments):
             data = await _groq_json(summary_processor, prompt, "spoken-math conversion", 2500)
             rows = data.get("conversions")
             if not isinstance(rows, list):
-                raise TranscriptAIError("Groq returned no structured math conversions.")
+                raise TranscriptAIError(
+                    f"{runtime().label} returned no structured math conversions."
+                )
             positions = {str(index): index for index, _ in batch}
             used = set()
             for row in rows:

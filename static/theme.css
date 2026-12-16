@@ -1290,6 +1290,16 @@ body .search-highlight.active {
     gap: 0.5rem;
 }
 
+.transcript-confidence-empty {
+    margin: 0.5rem 0;
+    padding: 1rem;
+    border: 1px dashed var(--border-strong);
+    border-radius: 0.5rem;
+    color: var(--text-2);
+    background: var(--surface-2);
+    text-align: center;
+}
+
 .transcript-confidence-controls input[type="number"] {
     width: 5.5rem;
 }

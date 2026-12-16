@@ -44,29 +44,41 @@ function updateTranscriptConfidenceStatus() {
     if (!status) return;
     let scored = 0;
     let total = 0;
+    let low = 0;
     for (const item of state.currentTranscript || []) {
         const words = Array.isArray(item.words) ? item.words : [];
         if (words.length) {
             for (const word of words) {
                 total++;
-                if (confidenceValue(item, word) !== null) scored++;
+                if (confidenceValue(item, word) !== null) {
+                    scored++;
+                    if (isLowConfidence(item, word)) low++;
+                }
             }
         } else {
             total++;
-            if (confidenceValue(item) !== null) scored++;
+            if (confidenceValue(item) !== null) {
+                scored++;
+                if (isLowConfidence(item)) low++;
+            }
         }
     }
-    if (!total || scored === total) {
+    if (!total) {
         status.textContent = '';
     } else if (!scored) {
         status.textContent = (
-            'No ASR confidence scores are stored for this transcript. Use Auto-Fix to run a contextual '
-            + 'AI review of the transcript segments.'
+            'No ASR confidence scores are available for this transcript. Auto-Fix can run a contextual '
+            + 'AI review of its segments, or regenerate it with a score-producing Whisper model.'
+        );
+    } else if (scored === total) {
+        status.textContent = (
+            `${low} low-confidence ${low === 1 ? 'item' : 'items'} found below `
+            + `${Math.round(confidenceThreshold() * 100)}%.`
         );
     } else {
         status.textContent = (
-            `Confidence scores are available for ${scored} of ${total} words or segments; `
-            + 'unscored items cannot be flagged as low confidence.'
+            `${low} low-confidence items found below ${Math.round(confidenceThreshold() * 100)}%; `
+            + `scores are available for ${scored} of ${total} words or segments.`
         );
     }
 }
@@ -327,6 +339,21 @@ export function updateTranscriptDisplay() {
         
         transcriptContainer.appendChild(div);
     });
+    if (lowConfidenceOnly && !transcriptContainer.children.length) {
+        const empty = document.createElement('div');
+        empty.className = 'transcript-confidence-empty';
+        const hasScores = state.currentTranscript.some(item => {
+            const words = Array.isArray(item.words) ? item.words : [];
+            return words.length
+                ? words.some(word => confidenceValue(item, word) !== null)
+                : confidenceValue(item) !== null;
+        });
+        empty.textContent = hasScores
+            ? `No transcript items are below ${Math.round(confidenceThreshold() * 100)}% confidence.`
+            : 'Low-confidence filtering is unavailable because this transcript has no ASR scores. '
+                + 'Use Auto-Fix for a contextual review or regenerate the transcript.';
+        transcriptContainer.appendChild(empty);
+    }
     updateTranscriptReviewMarks();
     updateAutoFixControls();
     updateTranscriptConfidenceStatus();
@@ -493,13 +520,23 @@ async function acceptAllTranscriptSuggestions() {
 }
 
 function jumpToNextLowConfidenceWord() {
-    const nodes = [...elements.transcriptContainer.querySelectorAll('.transcript-word.low-confidence')];
+    const nodes = [
+        ...elements.transcriptContainer.querySelectorAll(
+            '.transcript-word.low-confidence, .transcript-line.low-confidence'
+        ),
+    ];
     if (!nodes.length) {
         showNotification('No low-confidence words are visible. Check the threshold or filter.', 'info');
         return;
     }
-    const next = nodes.find(node => Number(node.dataset.wordStart || 0) > elements.videoPlayer.currentTime)
-        || nodes[0];
+    const startsAt = node => {
+        if (Number.isFinite(Number(node.dataset.wordStart))) {
+            return Number(node.dataset.wordStart);
+        }
+        const segmentIndex = Number(node.dataset.segmentIndex);
+        return Number(state.currentTranscript?.[segmentIndex]?.start || 0);
+    };
+    const next = nodes.find(node => startsAt(node) > elements.videoPlayer.currentTime) || nodes[0];
     next.scrollIntoView({block: 'center', behavior: 'smooth'});
     next.focus();
 }
@@ -640,7 +677,7 @@ document.getElementById('transcriptLowConfidenceFilter')?.addEventListener(
     'change', updateTranscriptDisplay,
 );
 document.getElementById('transcriptConfidenceThreshold')?.addEventListener(
-    'change', updateTranscriptDisplay,
+    'input', updateTranscriptDisplay,
 );
 document.getElementById('nextLowConfidenceBtn')?.addEventListener(
     'click', jumpToNextLowConfidenceWord,

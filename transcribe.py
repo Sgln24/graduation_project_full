@@ -52,7 +52,16 @@ class TranscriptionSRT(str):
         return instance
 
 
-def word_timestamps_to_segments(word_timestamps, language=None):
+def confidence_from_log_probability(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if not math.isfinite(value) or value > 0:
+        return None
+    return math.exp(value)
+
+
+def word_timestamps_to_segments(word_timestamps, language=None, fallback_confidence=None):
     sentences = []
     sentence_words = []
 
@@ -77,6 +86,12 @@ def word_timestamps_to_segments(word_timestamps, language=None):
         ]
         if probabilities:
             sentence["confidence"] = sum(probabilities) / len(probabilities)
+        elif isinstance(fallback_confidence, (int, float)) and not isinstance(
+            fallback_confidence, bool
+        ):
+            fallback = float(fallback_confidence)
+            if math.isfinite(fallback) and 0 <= fallback <= 1:
+                sentence["confidence"] = fallback
         if language:
             sentence["language"] = language
         sentences.append(sentence)
@@ -211,6 +226,11 @@ def transcribe_audio(
                 f"({format_clock(processed_duration)} of {format_clock(total_duration)})"
             )
             next_milestone = (int(progress) // 20 + 1) * 20
-        structured_segments = word_timestamps_to_segments(word_list, language)
+        fallback_confidence = confidence_from_log_probability(
+            getattr(segment, "avg_logprob", None)
+        )
+        structured_segments = word_timestamps_to_segments(
+            word_list, language, fallback_confidence=fallback_confidence
+        )
         sentence_data = TranscriptionSRT(timestamps_to_srt(word_list), structured_segments)
         yield sentence_data, progress
