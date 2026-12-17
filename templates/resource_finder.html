@@ -42,8 +42,8 @@
             <label class="check"><input id="resourceUseLlm" type="checkbox" checked> <span>Use AI for analysis and ranking</span></label>
             <label class="check" for="resourceCloudFallback">
                 <input id="resourceCloudFallback" type="checkbox">
-                <span>Use Groq AI
-                    <small>When selected, analyzed text and candidate resource titles/descriptions are sent to Groq. Search providers always receive your search query.</small>
+                <span><span data-ai-runtime-text="Use {provider} AI">Use Groq AI</span>
+                    <small data-ai-runtime-text="When selected, analyzed text and candidate resource titles/descriptions are sent to {provider}. Search providers always receive your search query.">When selected, analyzed text and candidate resource titles/descriptions are sent to Groq. Search providers always receive your search query.</small>
                 </span>
             </label>
             <div class="actions">
@@ -66,6 +66,7 @@
         <div class="actions"><button id="resourceFinderMore" class="btn btn-secondary" type="button" hidden>Load more</button></div>
     </main>
     <script src="/static/js/app-ui.js"></script>
+    <script src="/static/js/ai-runtime.js"></script>
     <script src="/static/js/resource-finder.js?v=20261029"></script>
 </body>
 </html>

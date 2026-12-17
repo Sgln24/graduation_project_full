@@ -1315,6 +1315,53 @@ Groq does not require local CUDA; audio is sent to Groq when selected.
 
 ### Configuration
 
+#### Use Groq on your PC and vLLM on the university server
+
+The same Git checkout supports both deployments through the machine-local
+`.env` file. Do not commit that file.
+
+On your PC, keep using Groq and omit all local model downloads:
+
+```dotenv
+AI_DEPLOYMENT_MODE=groq
+GROQ_API_KEY=your_groq_key
+GROQ_LLM_MODEL=openai/gpt-oss-120b
+TUTOR_GROQ_MODEL=openai/gpt-oss-20b
+```
+
+On the university server, download `openai/gpt-oss-20b` and start vLLM on a
+port separate from the FastAPI application:
+
+```bash
+vllm serve openai/gpt-oss-20b \
+  --served-model-name openai/gpt-oss-20b \
+  --host 127.0.0.1 \
+  --port 8001
+```
+
+Set the university server's `.env` to:
+
+```dotenv
+AI_DEPLOYMENT_MODE=local
+LOCAL_LLM_BASE_URL=http://127.0.0.1:8001/v1
+LOCAL_LLM_MODEL=openai/gpt-oss-20b
+LOCAL_LLM_API_KEY=local
+```
+
+If the application runs in Docker while vLLM runs on the host, use the
+host-reachable Docker network address instead of `127.0.0.1`. If vLLM uses
+`--api-key`, copy that value into `LOCAL_LLM_API_KEY`.
+
+`AI_DEPLOYMENT_MODE` affects chapters, translation, tutor, mind map, resource
+finder, lecture fusion, transcript repair, spoken-math conversion, and
+code-switch normalization. Local Whisper, YOLO, OCR, embeddings, and speaker
+diarization retain their existing model settings. Groq audio transcription is
+available only when `GROQ_API_KEY` is configured; choose a local Whisper option
+on the university server.
+
+Restart Uvicorn or Docker Compose after switching modes. The `/runtime_status`
+endpoint reports the active deployment, provider label, and model name.
+
 Local Whisper GPU inference needs CUDA 12 cuBLAS and cuDNN 9 in addition to
 a GPU recognized by PyTorch. On Linux, install `nvidia-cublas-cu12` and
 `nvidia-cudnn-cu12==9.*`, and include their `lib` directories in

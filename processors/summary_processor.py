@@ -24,6 +24,13 @@ from translation_services import (
 )
 from translation_checkpoint import TranslationCheckpointError
 from video_ranges import split_ranges
+from llm_runtime import (
+    create_client,
+    deployment_mode,
+    model_name as runtime_model_name,
+    runtime,
+    unavailable_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,9 +44,8 @@ MODEL_UNAVAILABLE_MARKERS = (
     "404", "not_found", "not found", "no longer available", "model_not_found",
     "does not exist", "decommissioned", "deprecated",
 )
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 PROVIDER_LABELS = {
-    "gemini": "Gemini", "groq": "Groq", "openai": "OpenAI",
+    "gemini": "Gemini", "groq": runtime().label, "openai": "OpenAI",
     "libretranslate": "LibreTranslate", "microsoft": "Microsoft Translator",
 }
 # Concurrent translation requests for Gemini/OpenAI; Groq stays at one.
@@ -56,7 +62,7 @@ TRANSCRIPT_LANGUAGES = {"de", "en", "ar", "pl"}
 
 def _safe_error_text(error):
     text = str(error)
-    for name in ("GOOGLE_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY"):
+    for name in ("GOOGLE_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "LOCAL_LLM_API_KEY"):
         secret = os.getenv(name)
         if secret:
             text = text.replace(secret, "[redacted]")
@@ -143,7 +149,9 @@ class SummaryProcessor:
         self.openai_client = None
         self.openai_model_name = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
         self.groq_client = None
-        self.groq_model_name = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
+        self.groq_model_name = runtime_model_name(
+            "GROQ_LLM_MODEL", "openai/gpt-oss-120b"
+        )
         self._refresh_openai_client()
         self._refresh_groq_client()
 
@@ -177,13 +185,17 @@ class SummaryProcessor:
                 print(f"Warning: OpenAI API initialization failed ({type(error).__name__}).")
 
     def _refresh_groq_client(self):
-        """Load a Groq client (OpenAI-compatible) if GROQ_API_KEY is configured."""
-        api_key = os.getenv("GROQ_API_KEY")
-        if OpenAI and api_key and getattr(self, "groq_client", None) is None:
+        """Load the configured Groq or local OpenAI-compatible client."""
+        active_runtime = runtime()
+        if (
+            OpenAI
+            and active_runtime.configured
+            and getattr(self, "groq_client", None) is None
+        ):
             try:
-                self.groq_client = OpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
+                self.groq_client = create_client(OpenAI)
             except Exception as error:
-                print(f"Warning: Groq API initialization failed ({type(error).__name__}).")
+                print(f"Warning: {active_runtime.label} initialization failed ({type(error).__name__}).")
 
     def _refresh_clients(self):
         for refresh in (
@@ -198,12 +210,19 @@ class SummaryProcessor:
     def _provider_chain_entry(requested_model):
         if not requested_model:
             return None
+        if requested_model.startswith("local:"):
+            return ("groq", runtime().default_model)
         if requested_model in SERVICE_MODELS:
             return (SERVICE_MODELS[requested_model][0], requested_model)
         if requested_model.startswith("gpt-"):
             return ("openai", requested_model)
         if requested_model.startswith("groq:"):
-            return ("groq", requested_model[len("groq:"):])
+            return (
+                "groq",
+                runtime().default_model
+                if deployment_mode() == "local"
+                else requested_model[len("groq:"):],
+            )
         return ("gemini", requested_model)
 
     def _provider_chain(self, requested_model=None, prefer_groq=False):
@@ -328,7 +347,12 @@ class SummaryProcessor:
             options["response_format"] = {"type": "json_object"}
         if max_tokens:
             options["max_completion_tokens"] = max_tokens
-        if fast and provider == "groq" and "gpt-oss" in model:
+        if (
+            fast
+            and provider == "groq"
+            and deployment_mode() == "groq"
+            and "gpt-oss" in model
+        ):
             options["extra_body"] = {"reasoning_effort": "low"}
         response = client.chat.completions.create(**options)
         self._record_completion_usage(provider, response)
@@ -359,11 +383,31 @@ class SummaryProcessor:
             "openai": bool(getattr(self, "openai_client", None)),
             **configured_services(),
         }
+        models = TRANSLATION_MODELS
+        if deployment_mode() == "local":
+            models = {
+                "",
+                f"local:{runtime().default_model}",
+                "gpt-4.1-mini",
+                *GEMINI_FALLBACK_MODELS,
+                *SERVICE_MODELS,
+            }
         return [
-            {"id": name, "label": SERVICE_MODELS[name][1] if name in SERVICE_MODELS else name,
-             "available": configured[self._provider_chain_entry(name)[0]]
-             and self._provider_chain_entry(name) not in getattr(self, "unavailable_models", set())}
-            for name in sorted(TRANSLATION_MODELS) if name and not name.startswith("gemini-2.5")
+            {
+                "id": name,
+                "label": (
+                    SERVICE_MODELS[name][1]
+                    if name in SERVICE_MODELS
+                    else (
+                        f"{runtime().label} ({runtime().default_model})"
+                        if name.startswith("local:")
+                        else name
+                    )
+                ),
+                "available": configured[self._provider_chain_entry(name)[0]]
+                and self._provider_chain_entry(name) not in getattr(self, "unavailable_models", set()),
+            }
+            for name in sorted(models) if name and not name.startswith("gemini-2.5")
         ]
 
     def _translation_chain(self, requested_model=None):
@@ -387,9 +431,11 @@ class SummaryProcessor:
 
     @staticmethod
     def _no_provider_message():
+        if deployment_mode() == "local":
+            return unavailable_message()
         return (
-            "No AI model is configured. Set GOOGLE_API_KEY (free), GROQ_API_KEY (free) "
-            "or OPENAI_API_KEY in the Colab runtime and restart the server."
+            "No AI model is configured. Set GOOGLE_API_KEY, GROQ_API_KEY "
+            "or OPENAI_API_KEY in the server environment and restart the server."
         )
     @staticmethod
     def _summary_language_instruction(language):

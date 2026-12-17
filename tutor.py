@@ -11,14 +11,20 @@ from urllib.request import Request, urlopen
 
 from embeddings import compute_embeddings, get_model
 from project_paths import TRANSCRIPTS_DIR
-from processors.transcript_versions import get_active_source
+from processors.transcript_versions import content_hash, get_active_source
+from llm_runtime import (
+    create_client,
+    deployment_mode,
+    model_name as runtime_model_name,
+    runtime,
+)
 
 try:
     from openai import OpenAI
 except ImportError:  # pragma: no cover
     OpenAI = None
 
-GROQ_MODEL = os.getenv("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b")
+GROQ_MODEL = runtime_model_name("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b")
 TUTOR_SESSIONS: Dict[str, List[Dict[str, str]]] = {}
 
 
@@ -58,6 +64,28 @@ def _video_transcript_paths(video_id: str) -> List[Path]:
     active_kind = active.get("kind") if isinstance(active, dict) else None
     active_source = active.get("source") if isinstance(active, dict) else None
     active_language = active.get("language") if isinstance(active, dict) else None
+
+    raw_path = None
+    cache_path = None
+    if active_kind == "translation" and active_language:
+        raw_path = TRANSCRIPTS_DIR / f"{video_id}_translated_{active_language}.json"
+        cache_path = (
+            TRANSCRIPTS_DIR
+            / f"{video_id}_translated_{active_language}_code_switch_normalized.json"
+        )
+    else:
+        source = active_source if active_source in {"uploaded", "youtube"} else "whisper"
+        raw_path = TRANSCRIPTS_DIR / f"{video_id}_{source}.json"
+        cache_path = TRANSCRIPTS_DIR / f"{video_id}_{source}_code_switch_normalized.json"
+    raw = _load_json(raw_path, None)
+    cached = _load_json(cache_path, None)
+    if (
+        isinstance(raw, list) and raw
+        and isinstance(cached, dict)
+        and cached.get("source_fingerprint") == content_hash(raw)
+        and isinstance(cached.get("transcript"), list)
+    ):
+        preferred_paths.append(cache_path)
 
     versions_dir = TRANSCRIPTS_DIR / "versions" / video_id
     if versions_dir.exists():
@@ -233,11 +261,9 @@ def _format_evidence(evidence: List[Dict[str, Any]]) -> str:
 
 
 def _call_groq(question: str, evidence: List[Dict[str, Any]], history: List[Dict[str, str]]) -> str:
-    if not os.getenv("GROQ_API_KEY"):
-        raise TutorError("Groq AI was selected, but GROQ_API_KEY is not configured.")
     if OpenAI is None:
-        raise TutorError("Groq AI requires the 'openai' package installed.")
-    client = OpenAI(api_key=os.getenv("GROQ_API_KEY"), base_url="https://api.groq.com/openai/v1")
+        raise TutorError("AI requires the 'openai' package installed.")
+    client = create_client(OpenAI)
     context = _format_evidence(evidence)
     prior = "\n".join(f"{turn['role']}: {turn['text']}" for turn in history[-4:])
     response = client.chat.completions.create(
@@ -303,9 +329,9 @@ def _deterministic_answer(question: str, evidence: List[Dict[str, Any]], externa
         f"({_format_timestamp(item.get('start', 0))}) {str(item.get('text', '')).strip()}" for item in ordered
     )
     answer = (
-        "Groq AI was not used for this answer, so here is what the lecture says about this, "
+        f"{runtime().label} was not used for this answer, so here is what the lecture says about this, "
         f"in order: {excerpts}\n\n"
-        "Enable Groq AI and configure GROQ_API_KEY to get an AI-written explanation."
+        f"Enable {runtime().label} to get an AI-written explanation."
     )
     if external:
         answer += " External references are separate from lecture-derived evidence and should be treated as supporting context, not as direct lecture claims."
@@ -338,7 +364,7 @@ def _build_lecture_answer(question: str, evidence: List[Dict[str, Any]], history
             answer = _call_groq(question, llm_evidence, history)
             used_cloud_fallback = True
         except Exception as exc:
-            cloud_error = str(exc) or "Groq request failed."
+            cloud_error = str(exc) or f"{runtime().label} request failed."
             answer = _deterministic_answer(question, evidence, [])
     else:
         answer = _deterministic_answer(question, evidence, [])
@@ -348,7 +374,7 @@ def _build_lecture_answer(question: str, evidence: List[Dict[str, Any]], history
 
     external_sources = []
     if not evidence:
-        if allow_cloud_fallback and os.getenv("GROQ_API_KEY"):
+        if allow_cloud_fallback and runtime().configured:
             external_sources = retrieve_external_sources(question, limit=3)
         elif not allow_cloud_fallback:
             external_sources = []
@@ -360,8 +386,9 @@ def _build_lecture_answer(question: str, evidence: List[Dict[str, Any]], history
         "evidence_insufficient": not bool(evidence),
         "used_cloud_fallback": used_cloud_fallback,
         "cloud_fallback_notice": (
-            f"Groq request failed: {cloud_error}" if cloud_error else
-            "User consented to send lecture excerpts to Groq for this request." if allow_cloud_fallback else "Groq AI is disabled for this request."
+            f"{runtime().label} request failed: {cloud_error}" if cloud_error else
+            f"User consented to send lecture excerpts to the {runtime().label} backend for this request."
+            if allow_cloud_fallback else f"{runtime().label} AI is disabled for this request."
         ),
         "source_count": len(lecture_sources),
     }
@@ -399,5 +426,5 @@ def answer_question(video_id: str, question: str, *, session_id: str = "default"
         "question": question,
         "transcript_segments_available": bool(segments),
         "local_model": GROQ_MODEL,
-        "local_runtime": "groq" if result["used_cloud_fallback"] else "deterministic",
+        "local_runtime": deployment_mode() if result["used_cloud_fallback"] else "deterministic",
     }

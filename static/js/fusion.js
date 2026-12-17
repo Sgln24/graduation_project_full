@@ -27,9 +27,22 @@
         }
     }
 
-    function checkRuntime() {
+    async function checkRuntime() {
         const note = $('fusionRuntime');
-        setAlert(note, 'Fusion works without a model runtime. Groq is used only when you opt in and GROQ_API_KEY is configured.', 'ok');
+        try {
+            const runtime = await readJson(
+                await fetch('/runtime_status'),
+                'Could not check the configured AI runtime.'
+            );
+            setAlert(
+                note,
+                `Fusion works without AI. ${runtime.ai_provider || 'Groq'} ` +
+                `(${runtime.ai_model || 'not configured'}) is used only when you opt in.`,
+                'ok'
+            );
+        } catch (error) {
+            setAlert(note, error.message, 'error');
+        }
     }
 
     function renderResult(payload) {

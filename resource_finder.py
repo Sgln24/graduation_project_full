@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 import resource_providers as providers
 from fusion import FusionValidationError, MAX_DOCUMENT_BYTES, _detect_document_kind, extract_document_text
 from tutor import OpenAI, groq_disabled
+from llm_runtime import create_client, model_name, runtime
 
 PAGE_SIZE = 10
 MAX_RESULTS = 200
@@ -109,12 +110,12 @@ def _parse_json(text: str) -> Optional[Any]:
 
 
 def _groq(system: str, prompt: str) -> Optional[Any]:
-    if not os.getenv("GROQ_API_KEY") or OpenAI is None:
+    if not runtime().configured or OpenAI is None:
         return None
     try:
-        client = OpenAI(api_key=os.getenv("GROQ_API_KEY"), base_url="https://api.groq.com/openai/v1")
+        client = create_client(OpenAI)
         reply = client.chat.completions.create(
-            model=os.getenv("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b"),
+            model=model_name("TUTOR_GROQ_MODEL", "openai/gpt-oss-20b"),
             messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}], temperature=0.1)
         return _parse_json(reply.choices[0].message.content or "")
     except Exception:
@@ -125,20 +126,26 @@ def ask_llm(system: str, prompt: str, validate: Callable[[Any], Optional[Any]], 
             notices: List[str], what: str) -> Tuple[Optional[Any], Optional[str]]:
     """Use Groq only with explicit consent; otherwise retain heuristic results."""
     if allow_cloud and not local_only():
-        if not os.getenv("GROQ_API_KEY"):
+        if not runtime().configured:
             notices.append(
-                "Groq AI was selected, but GROQ_API_KEY is not configured; heuristic results will be used."
+                f"{runtime().label} was selected, but it is not configured; heuristic results will be used."
             )
             return None, None
         if OpenAI is None:
-            notices.append("Groq AI requires the 'openai' package; heuristic results will be used.")
+            notices.append(
+                f"{runtime().label} AI requires the 'openai' package; "
+                "heuristic results will be used."
+            )
             return None, None
         result = validate(_groq(system, prompt))
         if result is not None:
-            notices.append(f"{what.capitalize()} was sent to Groq (cloud) with your consent.")
+            notices.append(
+                f"{what.capitalize()} was sent to {runtime().label} with your consent."
+            )
             return result, "groq"
         notices.append(
-            f"Groq could not provide a usable response for {what}; heuristic results will be used."
+            f"{runtime().label} could not provide a usable response for {what}; "
+            "heuristic results will be used."
         )
     return None, None
 
