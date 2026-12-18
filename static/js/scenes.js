@@ -1158,6 +1158,10 @@ export function showDetectionOverlay(scene) {
                     icon = 'fa-font';
                     label = 'Other Text';
                     break;
+                case 'obj-text':
+                    icon = 'fa-table';
+                    label = 'Table and Diagram Text';
+                    break;
                 case 'unmatched':
                     icon = 'fa-question-circle';
                     label = 'Unmatched Text (Surya)';

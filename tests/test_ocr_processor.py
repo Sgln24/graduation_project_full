@@ -150,5 +150,126 @@ class TesseractProgressTests(unittest.TestCase):
         self.assertTrue(os.path.exists(scene_path))
 
 
+class FakeYoloBox:
+    def __init__(self, class_id, bbox, confidence=0.9):
+        import numpy as np
+        self.xyxy = np.array([bbox], dtype=float)
+        self.conf = np.array([confidence])
+        self.cls = np.array([class_id])
+
+
+class FakeYoloResult:
+    names = {0: "Title", 1: "Obj-text", 2: "Table", 3: "Image"}
+    orig_shape = (720, 1280)
+
+    def __init__(self):
+        self.boxes = [
+            FakeYoloBox(0, [10, 10, 400, 60]),
+            FakeYoloBox(1, [20, 200, 200, 240]),
+            FakeYoloBox(2, [10, 190, 800, 600]),
+            FakeYoloBox(3, [900, 500, 1200, 700]),
+        ]
+
+
+class YoloTextClassTests(unittest.TestCase):
+    def test_text_inside_tables_and_diagrams_is_sent_to_ocr(self):
+        processor = OCRProcessor.__new__(OCRProcessor)
+        with mock.patch.object(OCRProcessor, "yolo_model", lambda path: [FakeYoloResult()]):
+            result = processor.process_image_with_yolo("slide.jpg")
+
+        by_class = {d["class"]: d for d in result["detections"]}
+        self.assertTrue(by_class["Obj-text"]["needs_ocr"])
+        self.assertEqual(by_class["Obj-text"]["ocr_class"], "obj-text")
+        self.assertTrue(by_class["Title"]["needs_ocr"])
+        self.assertNotIn("needs_ocr", by_class["Table"])
+        self.assertNotIn("needs_ocr", by_class["Image"])
+
+
+class TesseractPreparationTests(unittest.TestCase):
+    def setUp(self):
+        ocr_processor._tesseract_languages_cache = None
+        self.addCleanup(setattr, ocr_processor, "_tesseract_languages_cache", None)
+
+    def test_small_crops_are_enlarged_with_margin(self):
+        from PIL import Image
+        image = Image.new("RGB", (400, 200), "white")
+        crop = ocr_processor.prepare_ocr_crop(image, [100, 50, 200, 80])
+        padding = ocr_processor.TESSERACT_CROP_PADDING
+        self.assertEqual(crop.mode, "L")
+        self.assertEqual(crop.size, (
+            (100 + 2 * padding) * ocr_processor.TESSERACT_UPSCALE,
+            (30 + 2 * padding) * ocr_processor.TESSERACT_UPSCALE,
+        ))
+
+    def test_crops_stay_inside_the_image_and_enlargement_is_capped(self):
+        from PIL import Image
+        image = Image.new("RGB", (2000, 100), "white")
+        crop = ocr_processor.prepare_ocr_crop(image, [-10, -10, 2010, 110])
+        self.assertLessEqual(max(crop.size), ocr_processor.TESSERACT_MAX_SIDE + 1)
+        self.assertGreater(crop.size[0], 2000)
+
+    def test_light_text_on_dark_background_is_inverted(self):
+        from PIL import Image, ImageDraw
+        image = Image.new("RGB", (200, 80), (20, 30, 50))
+        ImageDraw.Draw(image).rectangle([20, 20, 120, 50], fill=(240, 240, 240))
+        crop = ocr_processor.prepare_ocr_crop(image, [0, 0, 200, 80])
+        from PIL import ImageStat
+        self.assertGreater(ImageStat.Stat(crop).mean[0], 128)
+
+    def test_arabic_is_used_only_when_installed(self):
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(ocr_processor.pytesseract, "get_languages", return_value=["eng", "osd", "ara"]):
+            os.environ.pop("TESSERACT_LANGS", None)
+            self.assertEqual(ocr_processor.tesseract_languages(), "eng+ara")
+        ocr_processor._tesseract_languages_cache = None
+        with mock.patch.object(ocr_processor.pytesseract, "get_languages", return_value=["eng", "osd"]):
+            os.environ.pop("TESSERACT_LANGS", None)
+            self.assertEqual(ocr_processor.tesseract_languages(), "eng")
+
+    def test_environment_variable_overrides_languages(self):
+        with mock.patch.dict(os.environ, {"TESSERACT_LANGS": "eng+fra"}):
+            self.assertEqual(ocr_processor.tesseract_languages(), "eng+fra")
+
+    def test_tesseract_receives_language_and_page_mode(self):
+        from PIL import Image
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path = os.path.join(directory, "slide.png")
+        Image.new("RGB", (300, 100), "white").save(path)
+        processor = OCRProcessor.__new__(OCRProcessor)
+        with mock.patch.object(ocr_processor, "tesseract_languages", return_value="eng+ara"), \
+                mock.patch.object(ocr_processor.pytesseract, "image_to_string", return_value="hello\n world ") as read:
+            result = processor.perform_tesseract_ocr(path, [10, 10, 200, 60])
+
+        self.assertEqual(result, {"success": True, "text": "hello world"})
+        self.assertEqual(read.call_args.kwargs["lang"], "eng+ara")
+        self.assertEqual(read.call_args.kwargs["config"], "--psm 6")
+
+
+class IgnoredRegionTests(unittest.TestCase):
+    SIZE = [1000, 500]
+
+    def boxes(self, *bboxes):
+        return [{"class": "Other-text", "bbox": list(b)} for b in bboxes]
+
+    def test_boxes_inside_the_webcam_column_are_dropped(self):
+        detections = self.boxes((820, 20, 900, 40), (100, 100, 500, 200))
+        kept = OCRProcessor.drop_detections_in_regions(detections, [[0.8, 0.0, 1.0, 1.0]], self.SIZE)
+        self.assertEqual([d["bbox"] for d in kept], [[100, 100, 500, 200]])
+
+    def test_box_mostly_outside_the_region_is_kept(self):
+        detections = self.boxes((700, 100, 900, 150))   # only 100 of 200 px inside -> exactly half
+        kept = OCRProcessor.drop_detections_in_regions(detections, [[0.9, 0.0, 1.0, 1.0]], self.SIZE)
+        self.assertEqual(len(kept), 1)
+
+    def test_no_regions_changes_nothing(self):
+        detections = self.boxes((0, 0, 10, 10))
+        self.assertEqual(OCRProcessor.drop_detections_in_regions(detections, [], self.SIZE), detections)
+        self.assertEqual(OCRProcessor.drop_detections_in_regions(detections, None, self.SIZE), detections)
+
+    def test_missing_scene_file_gives_no_regions(self):
+        self.assertEqual(OCRProcessor.scene_ignore_regions("/nonexistent/scenes.json", 0), [])
+
+
 if __name__ == "__main__":
     unittest.main()

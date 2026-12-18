@@ -25,7 +25,7 @@ fastapi_responses_module = sys.modules.setdefault(
 fastapi_responses_module.JSONResponse = object
 fastapi_module.responses = fastapi_responses_module
 
-from processors.scene_processor import SceneProcessor, resolve_minimum_slide_duration
+from processors.scene_processor import DUPLICATE_CHANGE_FRACTION, SceneProcessor, resolve_minimum_slide_duration
 
 
 FRAME_WIDTH, FRAME_HEIGHT, FRAME_RATE = 640, 360, 1
@@ -335,6 +335,317 @@ class VideoStreamReleaseTests(unittest.TestCase):
         video = FakeStream()
         SceneProcessor._release_video_stream(video)
         self.assertTrue(video.closed)
+
+
+class SettledEndFrameTests(unittest.TestCase):
+    """The slide image must come from the steady end of the slide, so merged builds are visible."""
+
+    BULLETS = ["alpha beta gamma delta", "epsilon zeta eta theta", "iota kappa lambda mu", "nu xi omicron pi"]
+
+    def make_video(self, webcam=False):
+        plan = [
+            (0, dict(title="Build", bullets=self.BULLETS, shown=2)),
+            (13, dict(title="Build", bullets=self.BULLETS, shown=3)),
+            (26, dict(title="Build", bullets=self.BULLETS, shown=4)),
+            (40, dict(title="Next slide", bullets=self.BULLETS[::-1], shown=4)),
+        ]
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = os.path.join(directory.name, "builds.avi")
+        write_video(path, plan, 60, webcam=webcam)
+        return path
+
+    def test_image_time_is_after_the_last_build(self):
+        path = self.make_video()
+        cap = cv2.VideoCapture(path)
+        try:
+            seconds = SceneProcessor()._settled_end_time(cap, FRAME_RATE, 0.0, 40.0)
+        finally:
+            cap.release()
+        self.assertGreaterEqual(seconds, 26)
+        self.assertLess(seconds, 40)
+
+    def test_webcam_does_not_stop_the_frame_from_settling(self):
+        path = self.make_video(webcam=True)
+        processor = SceneProcessor()
+        _timestamps, _diagnostics, mask = processor._detect_adaptive(
+            path, {**detection_options("fewer", 10, 60), "preserve_slide_replacements": True}, []
+        )
+        self.assertIsNotNone(mask)
+        cap = cv2.VideoCapture(path)
+        try:
+            seconds = processor._settled_end_time(cap, FRAME_RATE, 0.0, 40.0, mask)
+        finally:
+            cap.release()
+        self.assertGreaterEqual(seconds, 26)
+
+    def test_interval_too_short_to_judge_falls_back_to_start(self):
+        path = self.make_video()
+        cap = cv2.VideoCapture(path)
+        try:
+            self.assertEqual(SceneProcessor()._settled_end_time(cap, FRAME_RATE, 12.0, 13.5), 12.0)
+        finally:
+            cap.release()
+
+    def test_adaptive_detection_still_returns_two_values(self):
+        path = self.make_video()
+        result = SceneProcessor().detect_adaptive_scenes(
+            path, {**detection_options("fewer", 10, 60), "preserve_slide_replacements": True}, []
+        )
+        self.assertEqual(len(result), 2)
+
+
+class FrameAccurateTimestampTests(unittest.TestCase):
+    """Detection samples once per second; the reported time must still be the real change."""
+
+    FPS = 10
+
+    def make_video(self, change_at, webcam=False):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = os.path.join(directory.name, "cut.avi")
+        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), self.FPS, (FRAME_WIDTH, FRAME_HEIGHT))
+        first = render_slide(title="Intro", bullets=["one two", "three four"], shown=2)
+        second = render_slide(title="Second", bullets=["five six", "seven eight"], shown=2)
+        for frame_number in range(int(40 * self.FPS)):
+            image = (second if frame_number / self.FPS >= change_at else first).copy()
+            if webcam:
+                inset = np.full((90, 120, 3), 60, np.uint8)
+                cv2.ellipse(inset, (int(60 + 12 * math.sin(frame_number / 3)), 50), (25, 32), 0, 0, 360, (150, 170, 210), -1)
+                image[FRAME_HEIGHT - 95:FRAME_HEIGHT - 5, FRAME_WIDTH - 125:FRAME_WIDTH - 5] = inset
+            writer.write(image)
+        writer.release()
+        return path
+
+    def test_cut_between_samples_is_dated_to_the_frame(self):
+        path = self.make_video(20.4)
+        cap = cv2.VideoCapture(path)
+        try:
+            refined = SceneProcessor()._refine_change_time(cap, self.FPS, 21.0)
+        finally:
+            cap.release()
+        self.assertAlmostEqual(refined, 20.4, delta=0.11)
+
+    def test_cut_exactly_on_a_sample_does_not_move(self):
+        path = self.make_video(20.0)
+        cap = cv2.VideoCapture(path)
+        try:
+            refined = SceneProcessor()._refine_change_time(cap, self.FPS, 20.0)
+        finally:
+            cap.release()
+        self.assertAlmostEqual(refined, 20.0, delta=0.11)
+
+    def test_detect_pipeline_reports_refined_time(self):
+        path = self.make_video(20.4, webcam=True)
+        processor = SceneProcessor()
+        timestamps, diagnostics, mask = processor._detect_adaptive(
+            path, {**detection_options("fewer", 10, 0), "preserve_slide_replacements": True}, []
+        )
+        refined = processor._refine_timestamps(path, timestamps, [], mask, diagnostics["pixel_change_level"])
+        self.assertEqual(len(refined), 2)
+        self.assertAlmostEqual(refined[1], 20.4, delta=0.11)
+
+    def test_chapter_timestamps_are_left_alone(self):
+        path = self.make_video(20.4)
+        processor = SceneProcessor()
+        self.assertEqual(processor._refine_timestamps(path, [0.0, 30.0], [30.0], None, 18), [0.0, 30.0])
+
+
+class SmallChangeDetectionTests(unittest.TestCase):
+    """Small and low-contrast replacements are slides; builds and noise are not."""
+
+    def detect(self, plan, detail="fewer", noise=0.0, duration=60):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = os.path.join(directory.name, "small.avi")
+        write_video(path, plan, duration, webcam=True)
+        times, _ = SceneProcessor().detect_adaptive_scenes(
+            path, {**detection_options(detail, 10, 0), "preserve_slide_replacements": True}, []
+        )
+        return [round(t) for t in times]
+
+    def test_title_only_change_is_a_new_slide_in_fewer(self):
+        plan = [
+            (0, dict(title="Step 1: Initialise the weights", bullets=["alpha beta", "gamma delta"], shown=2)),
+            (20, dict(title="Step 2: Compute the loss", bullets=["alpha beta", "gamma delta"], shown=2)),
+        ]
+        self.assertEqual(self.detect(plan), [0, 20])
+
+    def test_pure_build_is_still_not_a_new_slide_in_fewer(self):
+        plan = [
+            (0, dict(title="Build", bullets=["alpha beta", "gamma delta", "epsilon zeta"], shown=1)),
+            (20, dict(title="Build", bullets=["alpha beta", "gamma delta", "epsilon zeta"], shown=2)),
+        ]
+        self.assertEqual(self.detect(plan), [0])
+
+    def test_pixel_level_follows_the_video_noise(self):
+        quiet = [np.full((72, 128), 128, np.uint8) for _ in range(30)]
+        self.assertEqual(SceneProcessor._noise_pixel_level(quiet), 8)
+        rng = np.random.default_rng(0)
+        noisy = [np.clip(128 + rng.normal(0, 6, (72, 128)), 0, 255).astype(np.uint8) for _ in range(30)]
+        self.assertGreater(SceneProcessor._noise_pixel_level(noisy), 8)
+        self.assertLessEqual(SceneProcessor._noise_pixel_level(noisy), 18)
+
+    def test_content_replacement_needs_both_gain_and_loss(self):
+        before = np.full((144, 256), 240, np.uint8)
+        before[10:20, 10:110] = 40
+        added = before.copy(); added[60:70, 10:110] = 40
+        swapped = before.copy(); swapped[10:20, 10:110] = 240; swapped[60:70, 10:110] = 40
+        self.assertFalse(SceneProcessor._is_content_replacement(before, added, None, 12))
+        self.assertTrue(SceneProcessor._is_content_replacement(before, swapped, None, 12))
+        self.assertTrue(SceneProcessor._is_build(before, added, None, 12))
+        self.assertFalse(SceneProcessor._is_build(before, swapped, None, 12))
+
+
+class FrameRateRoundingTests(unittest.TestCase):
+    def test_slide_shown_for_two_seconds_at_16_fps_is_kept(self):
+        # At 16 fps the samples are 0.99999 s apart, so two samples are just under 2.0 s.
+        def slide(left):
+            image = np.full((144, 256), 240, np.uint8)
+            image[30:60, left:left + 60] = 30
+            image[90:120, left:left + 60] = 30
+            return image
+        step = 0.9999
+        shown = [slide(10)] * 5 + [slide(100)] * 2 + [slide(190)] * 3
+        samples = [(i * step, image) for i, image in enumerate(shown)]
+        options = {**detection_options("fewer", 10, 0), "preserve_slide_replacements": True}
+        times, _ = SceneProcessor()._select_adaptive_timestamps(samples, 9 * step, options, [])
+        self.assertEqual(len(times), 3)
+
+
+class LiveRegionTests(unittest.TestCase):
+    def test_webcam_column_becomes_a_normalised_box(self):
+        static = np.ones((144, 256), dtype=bool)
+        static[0:100, 200:256] = False
+        regions = SceneProcessor.live_regions(static)
+        self.assertEqual(len(regions), 1)
+        x1, y1, x2, y2 = regions[0]
+        self.assertAlmostEqual(x1, 199 / 256, places=2)
+        self.assertAlmostEqual(x2, 1.0, places=2)
+        self.assertEqual((y1, y2), (0.0, 1.0))   # side strip covers the participant list below
+
+    def test_live_box_in_the_middle_is_not_stretched(self):
+        static = np.ones((144, 256), dtype=bool)
+        static[40:80, 100:150] = False
+        (x1, y1, x2, y2), = SceneProcessor.live_regions(static)
+        self.assertLess(y2 - y1, 0.5)
+
+    def test_tiny_live_spots_and_no_mask_are_ignored(self):
+        static = np.ones((144, 256), dtype=bool)
+        static[10:13, 10:13] = False
+        self.assertEqual(SceneProcessor.live_regions(static), [])
+        self.assertEqual(SceneProcessor.live_regions(None), [])
+
+
+class SideStripMaskTests(unittest.TestCase):
+    def test_edge_strip_is_extended_to_full_height_and_to_the_edge(self):
+        live = np.zeros((144, 256), dtype=bool)
+        live[38:102, 205:252] = True          # speaker video, 4 px short of the right edge
+        extended = SceneProcessor._extend_side_strips(live)
+        self.assertTrue(extended[:, 205:].all())
+        self.assertFalse(extended[:, :205].any())
+
+    def test_wide_or_central_boxes_are_not_extended(self):
+        wide = np.zeros((144, 256), dtype=bool); wide[20:120, 100:256] = True
+        self.assertEqual(int(SceneProcessor._extend_side_strips(wide).sum()), int(wide.sum()))
+        middle = np.zeros((144, 256), dtype=bool); middle[40:80, 100:150] = True
+        self.assertEqual(int(SceneProcessor._extend_side_strips(middle).sum()), int(middle.sum()))
+
+    def test_content_that_is_new_on_a_blank_slide_is_not_a_replacement(self):
+        before = np.full((144, 256), 240, np.uint8)
+        photo = before.copy()
+        photo[40:100, 60:200] = np.tile(np.array([250, 120], np.uint8), 70)   # bright and dark pixels
+        self.assertFalse(SceneProcessor._is_content_replacement(before, photo, None, 10))
+
+
+class VideoSegmentTests(unittest.TestCase):
+    @staticmethod
+    def samples(playing):
+        rng = np.random.default_rng(3)
+        out = []
+        for second in range(120):
+            if playing[0] <= second < playing[1]:
+                image = rng.integers(0, 255, (144, 256), dtype=np.uint8)   # a video: every sample differs
+            else:
+                image = np.full((144, 256), 240, np.uint8)
+            out.append((float(second), image))
+        return out
+
+    def test_continuous_change_is_found_as_one_video_segment(self):
+        segments = SceneProcessor._find_video_segments(self.samples((30, 90)), None, 10)
+        self.assertEqual(len(segments), 1)
+        start, end = segments[0]
+        self.assertLessEqual(abs(start - 30), 16)
+        self.assertLessEqual(abs(end - 90), 16)
+
+    def test_slides_and_occasional_builds_are_not_video(self):
+        samples = self.samples((200, 200))
+        for second in (20, 55, 80):                       # three builds, far apart
+            samples = [(t, (img if not (second <= t < second + 40) else np.where(img > 0, img - 60, img).astype(np.uint8)))
+                       for t, img in samples]
+        self.assertEqual(SceneProcessor._find_video_segments(samples, None, 10), [])
+
+    def test_burst_inside_a_segment_keeps_first_and_end_changes(self):
+        selected = [{"time": float(t), "strength": 1.0} for t in (0, 10, 40, 50, 60, 70, 80, 90, 98)]
+        kept, removed = SceneProcessor._merge_video_changes(selected, [(35.0, 100.0)])
+        self.assertEqual([item["time"] for item in kept], [0.0, 10.0, 40.0, 90.0, 98.0])
+        self.assertEqual(removed, 4)
+
+    def test_segment_with_few_changes_is_left_alone(self):
+        selected = [{"time": float(t), "strength": 1.0} for t in (0, 40, 50, 60)]
+        kept, removed = SceneProcessor._merge_video_changes(selected, [(35.0, 100.0)])
+        self.assertEqual(len(kept), 4)
+        self.assertEqual(removed, 0)
+
+
+class SlowReplacementTests(unittest.TestCase):
+    """A slide replaced one small block at a time must still become a new slide."""
+
+    @staticmethod
+    def frame(step):
+        image = np.full((144, 256), 240, np.uint8)
+        for block in range(8):
+            top, left = 10 + block * 16, 20
+            # block shows "old" content until its step, then "new" content next to it
+            if step > block:
+                image[top:top + 2, left + 120:left + 150] = 30
+            else:
+                image[top:top + 2, left:left + 30] = 30
+        return image
+
+    def run_detection(self):
+        samples = []
+        second = 0.0
+        for step in range(9):
+            for _ in range(8):
+                samples.append((second, self.frame(step)))
+                second += 1.0
+        options = {**detection_options("fewer", 10, 0), "preserve_slide_replacements": True}
+        return SceneProcessor()._select_adaptive_timestamps(samples, second, options, [])
+
+    def test_each_step_is_small_but_the_total_is_a_new_slide(self):
+        a, b = self.frame(0), self.frame(1)
+        step_change = SceneProcessor._change_fraction(a, b, None, 12)
+        total_change = SceneProcessor._change_fraction(a, self.frame(8), None, 12)
+        self.assertLess(step_change, DUPLICATE_CHANGE_FRACTION)
+        self.assertGreater(total_change, 0.015)
+
+    def test_slow_replacement_is_detected(self):
+        times, diagnostics = self.run_detection()
+        self.assertGreaterEqual(len(times), 2)
+        self.assertGreaterEqual(diagnostics["drift_promoted"], 1)
+
+    def test_a_pure_build_sequence_is_not_promoted(self):
+        samples = []
+        for step in range(9):
+            image = np.full((144, 256), 240, np.uint8)
+            for block in range(step):
+                image[10 + block * 16:15 + block * 16, 20:50] = 30
+            samples += [(step * 8.0 + i, image) for i in range(8)]
+        options = {**detection_options("fewer", 10, 0), "preserve_slide_replacements": True}
+        times, diagnostics = SceneProcessor()._select_adaptive_timestamps(samples, 72.0, options, [])
+        self.assertEqual(len(times), 1)
+        self.assertEqual(diagnostics["drift_promoted"], 0)
 
 
 if __name__ == "__main__":

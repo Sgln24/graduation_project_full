@@ -1320,6 +1320,11 @@ input:checked + .toggle-slider:before {
     background-color: rgba(76, 175, 80, 0.2);
 }
 
+.detection-box.obj-text-detection {
+    border: 2px solid #00acc1;
+    background-color: rgba(0, 172, 193, 0.2);
+}
+
 /* Detection label */
 .detection-label {
     position: absolute;
