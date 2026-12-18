@@ -5,7 +5,7 @@ import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi.responses import JSONResponse
-from PIL import Image
+from PIL import Image, ImageOps, ImageStat
 import pytesseract
 from queue import Queue
 import threading
@@ -15,6 +15,16 @@ import asyncio
 from project_paths import resolve_model_path, FULLSIZE_IMAGES_DIR, SCENES_DIR
 
 TESSERACT_TIMEOUT_SECONDS = 30
+# YOLO classes whose boxes are read with OCR. "obj-text" is the text inside tables,
+# diagrams and charts; leaving it out meant that text was detected but never read.
+IGNORED_REGION_OVERLAP = 0.5
+OCR_TEXT_CLASSES = ("title", "page-text", "other-text", "caption", "obj-text")
+# Crops are enlarged before Tesseract: it reads small slide text much better at ~30 px glyph height.
+TESSERACT_UPSCALE = 3
+TESSERACT_MAX_SIDE = 3000
+TESSERACT_CROP_PADDING = 4
+TESSERACT_DARK_BACKGROUND_LEVEL = 110
+TESSERACT_PREFERRED_LANGUAGES = ("eng", "ara")
 TESSERACT_MISSING_MESSAGE = (
     "Tesseract OCR was not found. Install it (conda install -c conda-forge tesseract, "
     "or apt-get install tesseract-ocr on Colab/Linux) or set TESSERACT_CMD to tesseract's full path."
@@ -54,6 +64,54 @@ TESSERACT_CMD = configure_tesseract()
 
 def tesseract_available():
     return TESSERACT_CMD is not None
+
+
+_tesseract_languages_cache = None
+
+
+def tesseract_languages():
+    """Language string for Tesseract: English plus Arabic when its data is installed.
+
+    Set TESSERACT_LANGS (for example "eng+ara+fra") to override. Without Arabic
+    data installed this falls back to English only, as before.
+    """
+    global _tesseract_languages_cache
+    override = os.environ.get("TESSERACT_LANGS", "").strip()
+    if override:
+        return override
+    if _tesseract_languages_cache is None:
+        try:
+            installed = set(pytesseract.get_languages(config=""))
+        except Exception:
+            installed = set()
+        wanted = [language for language in TESSERACT_PREFERRED_LANGUAGES if language in installed]
+        _tesseract_languages_cache = "+".join(wanted) if wanted else "eng"
+    return _tesseract_languages_cache
+
+
+def prepare_ocr_crop(image, bbox):
+    """Crop a text box and clean it up for Tesseract.
+
+    Adds a small margin, converts to grayscale, stretches the contrast, turns
+    light-on-dark text into dark-on-light, and enlarges small crops.
+    """
+    x1, y1, x2, y2 = bbox
+    width, height = image.size
+    padding = TESSERACT_CROP_PADDING
+    crop = image.crop((
+        max(0, int(x1) - padding), max(0, int(y1) - padding),
+        min(width, int(x2) + padding), min(height, int(y2) + padding),
+    )).convert("L")
+    crop = ImageOps.autocontrast(crop)
+    if crop.size[0] * crop.size[1] and ImageStat.Stat(crop).mean[0] < TESSERACT_DARK_BACKGROUND_LEVEL:
+        crop = ImageOps.invert(crop)
+    scale = min(TESSERACT_UPSCALE, TESSERACT_MAX_SIDE / max(1, max(crop.size)))
+    if scale > 1:
+        crop = crop.resize(
+            (max(1, round(crop.size[0] * scale)), max(1, round(crop.size[1] * scale))),
+            Image.LANCZOS,
+        )
+    return crop
 
 # Import Surya for OCR
 try:
@@ -160,7 +218,9 @@ class OCRProcessor:
                     break
                 
                 video_id, scene_index, image_path, scene_path = item
-                result = self.process_image_with_yolo(image_path)
+                result = self.process_image_with_yolo(
+                    image_path, self.scene_ignore_regions(scene_path, scene_index)
+                )
                 
                 if result["success"]:
                     self.update_scene_with_yolo_results(scene_path, scene_index, result)
@@ -172,8 +232,41 @@ class OCRProcessor:
                 with self.task_lock:
                     self.yolo_tasks_completed += 1
 
-    def process_image_with_yolo(self, image_path: str):
-        """Process an image with YOLOv8 and return the results."""
+    @staticmethod
+    def scene_ignore_regions(scene_path, scene_index):
+        try:
+            with open(scene_path, "r") as f:
+                return json.load(f)[scene_index].get("ignore_regions") or []
+        except (OSError, ValueError, IndexError, KeyError, TypeError):
+            return []
+
+    @staticmethod
+    def drop_detections_in_regions(detections, regions, image_size):
+        """Remove boxes that mostly lie inside ignored (webcam / participant list) areas."""
+        if not regions or not image_size:
+            return detections
+        width, height = image_size
+        kept = []
+        for detection in detections:
+            x1, y1, x2, y2 = detection["bbox"]
+            area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+            inside = 0.0
+            for rx1, ry1, rx2, ry2 in regions:
+                overlap_w = min(x2, rx2 * width) - max(x1, rx1 * width)
+                overlap_h = min(y2, ry2 * height) - max(y1, ry1 * height)
+                if overlap_w > 0 and overlap_h > 0:
+                    inside += overlap_w * overlap_h
+            if area > 0 and inside / area >= IGNORED_REGION_OVERLAP:
+                continue
+            kept.append(detection)
+        return kept
+
+    def process_image_with_yolo(self, image_path: str, ignore_regions=None):
+        """Process an image with YOLOv8 and return the results.
+
+        ``ignore_regions`` are [x1, y1, x2, y2] fractions of the image (webcam,
+        participant list); boxes mostly inside them are dropped.
+        """
         if self.__class__.yolo_model is None:
             return {"success": False, "error": "YOLOv8 model not loaded"}
         
@@ -199,7 +292,7 @@ class OCRProcessor:
                         "bbox": [round(x, 2) for x in [x1, y1, x2, y2]]
                     }
                     
-                    if class_name.lower() in ["title", "page-text", "other-text", "caption"]:
+                    if class_name.lower() in OCR_TEXT_CLASSES:
                         detection["needs_ocr"] = True
                         detection["ocr_class"] = class_name.lower()
                     
@@ -207,6 +300,7 @@ class OCRProcessor:
             
             # Merge overlapping text detections
             detections = self.merge_overlapping_detections(detections)
+            detections = self.drop_detections_in_regions(detections, ignore_regions, image_size)
             
             response = {
                 "success": True,
@@ -573,10 +667,14 @@ class OCRProcessor:
         """Perform OCR on a specific region of an image."""
         try:
             with Image.open(image_path) as image:
-                x1, y1, x2, y2 = bbox
-                cropped = image.crop((x1, y1, x2, y2))
+                cropped = prepare_ocr_crop(image, bbox)
                 cropped.load()
-            text = pytesseract.image_to_string(cropped, timeout=TESSERACT_TIMEOUT_SECONDS)
+            text = pytesseract.image_to_string(
+                cropped,
+                lang=tesseract_languages(),
+                config="--psm 6",
+                timeout=TESSERACT_TIMEOUT_SECONDS,
+            )
             text = ' '.join(text.split())
 
             return {

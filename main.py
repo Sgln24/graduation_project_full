@@ -746,7 +746,7 @@ async def detect_scenes(video_id: str, request: Request, background_tasks: Backg
     if not video_path:
         raise HTTPException(status_code=404, detail="Video not found")
     data = await request.json()
-    mode = data.get("mode", "content")
+    mode = data.get("mode", "adaptive")
     try:
         options = {
             "adaptive_detail": str(data.get("adaptive_detail", "balanced")),
