@@ -17,6 +17,14 @@ except ImportError:  # pragma: no cover - optional dependency for local embeddin
 from project_paths import TRANSCRIPTS_DIR, SCENES_DIR
 from processors.transcript_processor import clean_transcript_segments
 
+# all-MiniLM-L6-v2 only understands English. The multilingual model has the same 384
+# dimensions and covers Arabic and English, so Arabic slides and speech can be linked.
+# Set EMBEDDING_MODEL to switch (for example back to all-MiniLM-L6-v2).
+DEFAULT_EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
+
+def embedding_model_name() -> str:
+    return os.environ.get("EMBEDDING_MODEL", "").strip() or DEFAULT_EMBEDDING_MODEL
+
 # Global variables
 model = None
 model_lock = threading.Lock()
@@ -31,7 +39,7 @@ def get_model():
             if model is None:
                 print("Loading sentence transformer model...")
                 # Using a smaller, faster model that's still good for semantic similarity
-                model = SentenceTransformer('all-MiniLM-L6-v2')
+                model = SentenceTransformer(embedding_model_name())
                 print("Sentence transformer model loaded.")
     return model
 

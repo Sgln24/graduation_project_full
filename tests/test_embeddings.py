@@ -48,5 +48,20 @@ class CleanTranscriptEmbeddingTests(unittest.TestCase):
             self.assertEqual(json.loads(transcript_path.read_text(encoding="utf-8")), original)
 
 
+class EmbeddingModelChoiceTests(unittest.TestCase):
+    def test_default_model_is_multilingual(self):
+        with mock.patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("EMBEDDING_MODEL", None)
+            self.assertEqual(embeddings.embedding_model_name(), "paraphrase-multilingual-MiniLM-L12-v2")
+
+    def test_environment_variable_overrides_model(self):
+        with mock.patch.dict("os.environ", {"EMBEDDING_MODEL": "all-MiniLM-L6-v2"}):
+            self.assertEqual(embeddings.embedding_model_name(), "all-MiniLM-L6-v2")
+
+    def test_blank_variable_uses_default(self):
+        with mock.patch.dict("os.environ", {"EMBEDDING_MODEL": "  "}):
+            self.assertEqual(embeddings.embedding_model_name(), embeddings.DEFAULT_EMBEDDING_MODEL)
+
+
 if __name__ == "__main__":
     unittest.main()
