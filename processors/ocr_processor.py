@@ -11,6 +11,8 @@ from queue import Queue
 import threading
 from ultralytics import YOLO
 import asyncio
+import cv2
+import numpy as np
 
 from project_paths import resolve_model_path, FULLSIZE_IMAGES_DIR, SCENES_DIR
 
@@ -25,6 +27,14 @@ TESSERACT_MAX_SIDE = 3000
 TESSERACT_CROP_PADDING = 4
 TESSERACT_DARK_BACKGROUND_LEVEL = 110
 TESSERACT_PREFERRED_LANGUAGES = ("eng", "ara")
+# Adaptive thresholding (block size must be odd) separates text from uneven slide
+# backgrounds much better than a global contrast stretch, mainly for dense Arabic.
+TESSERACT_ADAPTIVE_BLOCK = 41
+TESSERACT_ADAPTIVE_C = 15
+# Words found outside every YOLO box are kept only above this Tesseract confidence.
+GAP_TEXT_MIN_CONFIDENCE = 60
+GAP_TEXT_SCALE = 2
+GAP_TEXT_CLASS = "uncovered-text"
 TESSERACT_MISSING_MESSAGE = (
     "Tesseract OCR was not found. Install it (conda install -c conda-forge tesseract, "
     "or apt-get install tesseract-ocr on Colab/Linux) or set TESSERACT_CMD to tesseract's full path."
@@ -112,6 +122,65 @@ def prepare_ocr_crop(image, bbox):
             Image.LANCZOS,
         )
     return crop
+
+
+def binarize_ocr_crop(crop):
+    """Adaptive-threshold a crop made by prepare_ocr_crop (dark text on light)."""
+    gray = np.array(crop.convert("L"))
+    block = TESSERACT_ADAPTIVE_BLOCK
+    if min(gray.shape) <= block:  # tiny crop: the window would not fit
+        return crop
+    binary = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY,
+        block, TESSERACT_ADAPTIVE_C,
+    )
+    return Image.fromarray(binary)
+
+
+def find_uncovered_words(image, boxes, ignore_regions=None, min_confidence=GAP_TEXT_MIN_CONFIDENCE):
+    """Read words that lie outside every detected box (YOLO often misses them).
+
+    Returns (text, bbox) in reading order (top to bottom, right to left), or
+    ("", None) when nothing reliable is found. The image is read in both
+    polarities so light-on-dark paragraphs are found too.
+    """
+    width, height = image.size
+    scale = GAP_TEXT_SCALE
+    gray = ImageOps.autocontrast(image.convert("L"))
+    pad = 6
+
+    def covered(cx, cy):
+        if any(x1 - pad <= cx <= x2 + pad and y1 - pad <= cy <= y2 + pad for x1, y1, x2, y2 in boxes):
+            return True
+        return any(rx1 * width <= cx <= rx2 * width and ry1 * height <= cy <= ry2 * height
+                   for rx1, ry1, rx2, ry2 in (ignore_regions or []))
+
+    words = []
+    for invert in (False, True):
+        page = ImageOps.invert(gray) if invert else gray
+        page = page.resize((width * scale, height * scale), Image.LANCZOS)
+        data = pytesseract.image_to_data(
+            page, lang=tesseract_languages(), config="--psm 11",
+            output_type=pytesseract.Output.DICT, timeout=TESSERACT_TIMEOUT_SECONDS,
+        )
+        for i, word in enumerate(data["text"]):
+            word = word.strip()
+            if len(word) < 2 or float(data["conf"][i]) < min_confidence:
+                continue
+            x, y, w, h = (data[k][i] / scale for k in ("left", "top", "width", "height"))
+            if covered(x + w / 2, y + h / 2):
+                continue
+            words.append((word, float(data["conf"][i]), x, y, w, h))
+    kept = []
+    for word in sorted(words, key=lambda item: -item[1]):  # drop the same word seen in both polarities
+        if not any(abs(word[2] - k[2]) < word[4] * 0.6 and abs(word[3] - k[3]) < word[5] * 0.6 for k in kept):
+            kept.append(word)
+    if not kept:
+        return "", None
+    kept.sort(key=lambda item: (round(item[3] / 20), -item[2]))
+    bbox = [min(k[2] for k in kept), min(k[3] for k in kept),
+            max(k[2] + k[4] for k in kept), max(k[3] + k[5] for k in kept)]
+    return " ".join(k[0] for k in kept), [round(v, 2) for v in bbox]
 
 # Import Surya for OCR
 try:
@@ -617,6 +686,10 @@ class OCRProcessor:
             finally:
                 executor.shutdown(wait=True, cancel_futures=True)
 
+            if not stopped:
+                if self.add_uncovered_text(scenes, jobs, scene_path):
+                    unsaved = True
+
             if unsaved:
                 self.write_scenes(scene_path, scenes)
 
@@ -663,11 +736,40 @@ class OCRProcessor:
                 "message": f"OCR failed: {e}"
             }, status="error")
 
+    def add_uncovered_text(self, scenes, jobs, scene_path):
+        """Add one extra detection per slide for text that no YOLO box covered."""
+        changed = False
+        done = set()
+        for scene_index, _detection_index, _bbox, image_path in jobs:
+            if scene_index in done or scene_index >= len(scenes):
+                continue
+            done.add(scene_index)
+            yolo = scenes[scene_index].get("yolo_detections", {})
+            detections = yolo.get("detections", [])
+            if any(d.get("class") == GAP_TEXT_CLASS for d in detections):
+                continue
+            boxes = [d["bbox"] for d in detections if d.get("needs_ocr")]
+            try:
+                with Image.open(image_path) as image:
+                    text, bbox = find_uncovered_words(
+                        image, boxes, scenes[scene_index].get("ignore_regions") or [])
+            except Exception as error:
+                print(f"Could not look for uncovered text on slide {scene_index + 1}: {error}")
+                continue
+            if text:
+                detections.append({
+                    "class": GAP_TEXT_CLASS, "confidence": 1.0, "bbox": bbox,
+                    "ocr_text": text, "ocr_source": "tesseract-gap",
+                })
+                yolo["detections"] = detections
+                changed = True
+        return changed
+
     def perform_tesseract_ocr(self, image_path, bbox):
         """Perform OCR on a specific region of an image."""
         try:
             with Image.open(image_path) as image:
-                cropped = prepare_ocr_crop(image, bbox)
+                cropped = binarize_ocr_crop(prepare_ocr_crop(image, bbox))
                 cropped.load()
             text = pytesseract.image_to_string(
                 cropped,
