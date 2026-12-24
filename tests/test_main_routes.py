@@ -122,6 +122,24 @@ class MainPageRouteTests(unittest.TestCase):
                 self.assertEqual(saved.status_code, 200, saved.text)
                 self.assertEqual(saved.json(), generated.json())
 
+    def test_mindmap_routes_are_mounted(self):
+        import routers.mindmap as mindmap_routes
+        from tutor import TutorError
+        missing = self.client.get("/mindmap/lecture-1")
+        with patch.object(mindmap_routes.mindmap, "load_cached", return_value=None):
+            missing = self.client.get("/mindmap/lecture-1")
+        self.assertEqual(missing.status_code, 404)
+        with patch.object(mindmap_routes.mindmap, "load_cached", return_value={"video_id": "lecture-1"}):
+            self.assertEqual(self.client.get("/mindmap/lecture-1").json(), {"video_id": "lecture-1"})
+        with patch.object(mindmap_routes.mindmap, "generate_mindmap", return_value={"video_id": "lecture-1", "nodes": []}) as generate:
+            response = self.client.post("/mindmap/lecture-1/generate", json={"use_llm": False})
+        self.assertEqual(response.status_code, 200, response.text)
+        generate.assert_called_once_with("lecture-1", use_llm=False, allow_cloud_fallback=False)
+        with patch.object(mindmap_routes.mindmap, "generate_mindmap", side_effect=TutorError("No transcript is available")):
+            failed = self.client.post("/mindmap/lecture-1/generate", json={})
+        self.assertEqual(failed.status_code, 400)
+        self.assertIn("No transcript", failed.json()["detail"])
+
     def test_fusion_job_exposes_generated_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(main, "EXPORTS_DIR", Path(directory)):

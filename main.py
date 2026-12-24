@@ -77,6 +77,7 @@ import content_edits
 from content_languages import localized_scenes, scene_title
 from content_history import router as content_history_router, ContentHistoryMiddleware
 from routers.quiz import router as quiz_router
+from routers.mindmap import router as mindmap_router
 from routers.ai_slide_deck import router as ai_slide_deck_router
 from routers.transcript_ai import router as transcript_ai_router
 from services.transcript_ai import convert_spoken_math, suggest_transcription_glossary
@@ -99,6 +100,7 @@ app.include_router(library.router)
 app.include_router(library_search_router)
 app.include_router(content_history_router)
 app.include_router(quiz_router)
+app.include_router(mindmap_router)
 app.include_router(ai_slide_deck_router)
 app.include_router(transcript_ai_router)
 app.add_middleware(ContentHistoryMiddleware)
