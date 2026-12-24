@@ -246,6 +246,59 @@ class TesseractPreparationTests(unittest.TestCase):
         self.assertEqual(read.call_args.kwargs["config"], "--psm 6")
 
 
+class DenseTextTests(unittest.TestCase):
+    def test_binarize_gives_black_and_white_only(self):
+        import numpy as np
+        from PIL import Image, ImageDraw
+        crop = Image.new("L", (300, 200), 230)
+        ImageDraw.Draw(crop).rectangle([40, 60, 260, 120], fill=40)
+        out = ocr_processor.binarize_ocr_crop(crop)
+        self.assertEqual(set(np.unique(np.array(out))), {0, 255})
+        self.assertEqual(out.size, crop.size)
+
+    def test_binarize_leaves_tiny_crops_alone(self):
+        from PIL import Image
+        crop = Image.new("L", (30, 20), 200)
+        self.assertIs(ocr_processor.binarize_ocr_crop(crop), crop)
+
+    def test_words_outside_boxes_are_found_in_reading_order(self):
+        from PIL import Image
+        data = {
+            "text": ["inside", "second", "first", "weak", "x"],
+            "conf": ["90", "90", "90", "20", "95"],
+            "left": [100, 100, 600, 300, 300], "top": [100, 400, 400, 300, 300],
+            "width": [40, 40, 40, 40, 40], "height": [20, 20, 20, 20, 20],
+        }
+        scaled = {k: ([v * 2 for v in vals] if k in ("left", "top", "width", "height") else vals)
+                  for k, vals in data.items()}
+        image = Image.new("RGB", (1000, 600), "white")
+        with mock.patch.object(ocr_processor, "tesseract_languages", return_value="eng"), \
+                mock.patch.object(ocr_processor.pytesseract, "image_to_data", return_value=scaled):
+            text, bbox = ocr_processor.find_uncovered_words(image, [[50, 50, 250, 150]])
+        self.assertEqual(text, "first second")  # same line band: right-to-left
+        self.assertNotIn("inside", text)
+        self.assertNotIn("weak", text)
+        self.assertEqual(bbox[0], 100)
+
+    def test_uncovered_text_is_added_once_as_its_own_detection(self):
+        from PIL import Image
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path = os.path.join(directory, "0.jpg")
+        Image.new("RGB", (400, 200), "white").save(path)
+        scenes = [{"yolo_detections": {"detections": [
+            {"class": "title", "bbox": [0, 0, 100, 50], "needs_ocr": True}]}}]
+        jobs = [(0, 0, [0, 0, 100, 50], path)]
+        processor = OCRProcessor.__new__(OCRProcessor)
+        with mock.patch.object(ocr_processor, "find_uncovered_words", return_value=("extra words", [1, 2, 3, 4])):
+            self.assertTrue(processor.add_uncovered_text(scenes, jobs, "unused"))
+            self.assertFalse(processor.add_uncovered_text(scenes, jobs, "unused"))
+        found = [d for d in scenes[0]["yolo_detections"]["detections"] if d["class"] == ocr_processor.GAP_TEXT_CLASS]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["ocr_text"], "extra words")
+        self.assertFalse(found[0].get("needs_ocr"))
+
+
 class IgnoredRegionTests(unittest.TestCase):
     SIZE = [1000, 500]
 
